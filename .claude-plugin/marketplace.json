@@ -1,0 +1,5 @@
+{
+  "name": "agents-panel",
+  "owner": { "name": "henripper" },
+  "plugins": [{ "name": "agents-panel", "source": "./", "description": "A live panel of this session's sub-agents: what each works on, its model, status, time and code" }]
+}
