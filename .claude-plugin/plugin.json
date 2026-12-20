@@ -1,1 +1,1 @@
-{ "name": "agents-panel", "author": { "name": "henrip" }, "version": "0.2.0", "description": "A live panel of this session's sub-agents: what each works on, its model, status and time", "types": "./types/index.d.ts" }
+{ "name": "agents-panel", "author": { "name": "henrip" }, "version": "0.3.0", "description": "A live panel of this session's sub-agents: what each works on, its model, status and time, plus times on chat messages", "types": "./types/index.d.ts" }

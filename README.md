@@ -6,6 +6,8 @@ A Claude Code mod that shows your session's sub-agents live, in a panel beside t
 - A card per agent: title, model, time, recent tool activity, and the code it is editing or running
 - Cards shrink as more agents run or the panel gets shorter
 
+It also puts the time on chat messages, and marks replies that arrived since your last message with **new**.
+
 The panel opens when the first sub-agent starts. `/agent-panel` reopens it.
 
 ## Install

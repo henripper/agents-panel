@@ -20,6 +20,6 @@ export type Act = {
 
 declare module 'claude-code' {
   interface PluginState {
-    'agents-panel': { runs: Run[]; now: number; acts: Record<string, Act> }
+    'agents-panel': { runs: Run[]; now: number; acts: Record<string, Act>; lastAsk: number; stamp: StateFamily<number> }
   }
 }

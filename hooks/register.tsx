@@ -2,6 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { AgentInfo, EngineInterface, Register } from 'claude-code'
 
 import type { Act, Run } from '../types'
+import { backfill, registerStamps } from './stamps'
 
 const PANE = 'agents-panel'
 const TITLE = 'Agents'
@@ -142,9 +143,11 @@ async function reconcile($: EngineInterface): Promise<void> {
   ])
 }
 
-export const register: Register = on => {
+export const register: Register = (on, options) => {
+  registerStamps(on, options)
   on('session.start', async ($, e, next) => {
     const result = await next(e)
+    void backfill($).catch(() => {})
     await $.command.register({ name: 'agent-panel', description: 'Show the sub-agents panel' })
     let ticks = 0
     $.clock.every(1000, () => {
