@@ -1,7 +1,9 @@
 import { atom, read, update } from 'claude-code'
 import type { AgentInfo, EngineInterface, Register } from 'claude-code'
 
-import type { Act, Run } from '../types'
+import type { Act, Item, Run } from '../types'
+import { changeAct, readActs, topicOf } from './acts'
+import { collect, makeThumbs, nameOf, openItem, readItems, thumbOf } from './files'
 import { backfill, registerStamps } from './stamps'
 
 const PANE = 'agents-panel'
@@ -10,7 +12,6 @@ const KEEP = 60
 
 const runs = atom({ plugin: 'agents-panel', key: 'runs' } as const, [] as Run[])
 const now = atom({ plugin: 'agents-panel', key: 'now' } as const, 0)
-const acts = atom({ plugin: 'agents-panel', key: 'acts' } as const, {} as Record<string, Act>)
 
 const HUE: Record<string, string> = { Opus: '#a77bf3', Sonnet: '#4f9cf9', Haiku: '#3fbf7f', Fable: '#f0883e' }
 const hue = (model: string) => HUE[model] ?? '#8b949e'
@@ -19,11 +20,6 @@ const STATE = { running: '#e3b341', done: '#3fbf7f', failed: '#f85149' } as cons
 export function modelName(model: string | undefined): string {
   const family = /(opus|sonnet|haiku|fable)/i.exec(model ?? '')?.[1]
   return family ? family[0]!.toUpperCase() + family.slice(1).toLowerCase() : model || '?'
-}
-
-export function topicOf(prompt: string): string {
-  const line = prompt.split('\n').map(l => l.replace(/^[#>*\-\s]+/, '').trim()).find(Boolean) ?? ''
-  return line.length > 100 ? `${line.slice(0, 99)}…` : line
 }
 
 export function clockText(ms: number): string {
@@ -43,20 +39,22 @@ export function statusOf(status: AgentInfo['status']): Run['status'] {
 const clean = (line: string) => line.replace(/\t/g, '  ').replace(/[\x00-\x1f\x7f]/g, '').slice(0, 160)
 const linesOf = (text: unknown, sign = '') =>
   typeof text === 'string' && text ? text.replace(/\n+$/, '').split('\n').slice(0, 60).map(l => sign + clean(l)) : []
-const short = (path: unknown) => (typeof path === 'string' ? path.split('/').slice(-2).join('/') : '')
+const short = (path: unknown) => (typeof path === 'string' ? path.split(/[\\/]/).slice(-2).join('/') : '')
 
 /** One tool call as the card shows it: what it is, and any code in it. */
 export function describe(input: Record<string, unknown>): { label: string; code: Omit<NonNullable<Act['code']>, 'at'> | null } {
   const tool = String(input.tool).replace(/^mcp__.*__/, '')
   const path = input.file_path ?? input.notebook_path ?? input.path
   const file = short(path)
-  const about = file || [input.command, input.pattern, input.query, input.url, input.description].find(v => typeof v === 'string')
+  // A command's own description says more than its first line; the card shows the code anyway.
+  const about = file || [input.description, input.command, input.pattern, input.query, input.url].find(v => typeof v === 'string')
   const label = clean(`${tool} ${String(about ?? '').split('\n')[0]}`.trim())
   const code = (lines: string[], isDiff: boolean, name = file) => ({ label, code: lines.length ? { file: name, isDiff, lines } : null })
   if (input.tool === 'Edit') return code([...linesOf(input.old_string, '-'), ...linesOf(input.new_string, '+')], true)
   if (input.tool === 'Write') return code(linesOf(input.content, '+'), true)
   if (input.tool === 'NotebookEdit') return code(linesOf(input.new_source, '+'), true)
   if (input.tool === 'Bash') return code(linesOf(input.command), false, 'run.sh')
+  if (input.tool === 'PowerShell') return code(linesOf(input.command), false, 'run.ps1')
   const script = input.code ?? input.script ?? input.python
   return code(linesOf(script), false, typeof input.python === 'string' || tool.includes('python') ? 'run.py' : file)
 }
@@ -78,6 +76,30 @@ export function layoutFor(share: number): { size: 'card' | 'open' | 'slim' | 'li
   if (share >= 5) return { size: 'open', rows: share - 3 }
   if (share >= 3) return { size: 'slim', rows: share - 2 }
   return { size: 'line', rows: 0 }
+}
+
+const FADE = 20_000
+const GONE = 180_000
+
+/** What of an agent's output is still on show, newest first: the newest stays, the rest fade and go. */
+export function freshItems(list: Item[], at: number, most: number): { item: Item; isFaded: boolean }[] {
+  return [...list]
+    .sort((a, b) => b.at - a.at)
+    .filter((item, i) => i === 0 || at - item.at < GONE)
+    .slice(0, most)
+    .map((item, i) => ({ item, isFaded: i > 0 && at - item.at > FADE }))
+}
+
+/** How a card's rows are shared between output, recent steps and code. */
+export function splitRows(rows: number, items: number, hasPicture: boolean, steps: number) {
+  const files = Math.min(items, rows >= 10 ? 3 : rows >= 6 ? 2 : rows >= 3 ? 1 : 0)
+  let left = rows - files
+  let picture = hasPicture ? Math.min(12, Math.floor(left * 0.65)) : 0
+  if (picture < 3) picture = 0
+  left -= picture
+  const trail = left >= 5 ? Math.min(steps, 3) : 0
+  left -= trail
+  return { files, picture, trail, code: picture && left < 2 ? 0 : left }
 }
 
 /** Tool calls of the last two minutes, in twenty slots. */
@@ -154,7 +176,8 @@ export const register: Register = (on, options) => {
       void (async () => {
         ticks += 1
         if (ticks % 3 === 0) await reconcile($)
-        if ((await read($, runs)).some(r => r.status === 'running')) await update($, now, () => Date.now())
+        const hasNew = await makeThumbs($)
+        if (hasNew || (await read($, runs)).some(r => r.status === 'running')) await update($, now, () => Date.now())
       })().catch(() => {})
     })
     return result
@@ -196,24 +219,36 @@ export const register: Register = (on, options) => {
   // A sub-agent's tool call is noted on its card; the call itself passes untouched.
   on('tool.call', async ($, e, next) => {
     const id = e.agentId
-    if (id !== undefined) {
-      try {
-        const seen = describe(e as unknown as Record<string, unknown>)
-        const at = Date.now()
-        await update($, acts, all => {
-          const old = all[id]
-          const act: Act = {
-            label: seen.label,
-            at,
-            beats: [...(old?.beats ?? []), at].slice(-60),
-            // Reading or searching leaves the last code on show.
-            code: seen.code ? { ...seen.code, at } : (old?.code ?? null),
-          }
-          return Object.fromEntries([...Object.entries(all).filter(([k]) => k !== id), [id, act]].slice(-KEEP))
-        })
-      } catch {}
+    if (id === undefined) return next(e)
+    const at = Date.now()
+    const step = e.tool_use_id ?? `${at}`
+    try {
+      const seen = describe(e as unknown as Record<string, unknown>)
+      await changeAct($, id, old => ({
+        ...old,
+        label: seen.label,
+        at,
+        beats: [...old.beats, at].slice(-60),
+        trail: [...(old.trail ?? []), { id: step, label: seen.label, at, endedAt: 0, isFailed: false }].slice(-6),
+        calls: (old.calls ?? 0) + 1,
+        // Reading or searching leaves the last code on show.
+        code: seen.code ? { ...seen.code, at } : old.code,
+      }))
+    } catch {}
+    let isFailed = true
+    try {
+      const out = await next(e)
+      isFailed = out.deny !== undefined || out.isError === true
+      // Not awaited: looking for files must never slow the agent. A failed command may still have made some.
+      if (out.deny === undefined) void collect($, id, e as unknown as Record<string, unknown>, out.result, at).catch(() => {})
+      return out
+    } finally {
+      const endedAt = Date.now()
+      void changeAct($, id, old => ({
+        ...old,
+        trail: (old.trail ?? []).map(s => (s.id === step ? { ...s, endedAt, isFailed } : s)),
+      })).catch(() => {})
     }
-    return next(e)
   })
 
   on('turn.complete', async ($, e, next) => {
@@ -227,9 +262,10 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const ui = $.ui.resolve(e)
-    const { Box, Text, Code } = ui
+    const { Box, Text, Code, Button } = ui
     const list = await read($, runs)
-    const doing = await read($, acts)
+    const doing = await readActs($)
+    const made = await readItems($)
     const at = (await read($, now)) || Date.now()
     const running = list.filter(r => r.status === 'running')
     const finished = list.filter(r => r.status !== 'running').sort((a, b) => b.endedAt - a.endedAt)
@@ -239,8 +275,14 @@ export const register: Register = (on, options) => {
 
     const room = e.props.scroll.bodyRows || 30
     const header = 4
-    const doneRows = Math.min(finished.length, running.length ? Math.max(1, Math.min(4, Math.floor(room / 8))) : Math.max(1, room - header - 2))
-    const share = Math.floor((room - header - doneRows - 1) / Math.max(1, running.length))
+    const least = running.length ? Math.floor((room - header - 2) / running.length) : 0
+    // Output goes on its agent's card; without one, on a shelf the finished agents share.
+    const onCard = (id: string) => least >= 9 && running.some(r => r.id === id)
+    const shelf = freshItems(made.filter(i => !onCard(i.agentId)), at, room >= 20 ? 4 : 2)
+    const shelfPicture = room >= 24 && running.length <= 1 ? shelf.find(s => s.item.isImage)?.item : undefined
+    const shelfRows = shelf.length ? 2 + shelf.length + (shelfPicture ? 9 : 0) : 0
+    const doneRows = Math.min(finished.length, running.length ? Math.max(1, Math.min(4, Math.floor(room / 8))) : Math.max(1, room - header - 2 - shelfRows))
+    const share = Math.floor((room - header - doneRows - 1 - (running.length ? shelfRows : 0)) / Math.max(1, running.length))
     const { size, rows } = layoutFor(share)
 
     const time = (r: Run) => (r.startedAt ? clockText((r.endedAt || at) - r.startedAt) : '')
@@ -256,6 +298,35 @@ export const register: Register = (on, options) => {
       return <Svg source={sparkSvg(values, hue(r.model))} alt="Tool calls in the last two minutes" width={100} height={14} />
     }
 
+    // A drawing may hold 2 MiB of pictures; stay well under it.
+    let budget = 1_200_000
+    const picture = (item: Item, rows: number) => {
+      const wide = Math.max(8, Math.min(255, e.props.bodyColumns - 6))
+      const thumb = rows >= 3 ? thumbOf(item) : undefined
+      if (!thumb || thumb.png.length > budget || e.surface === 'vscode' || e.surface === 'mobile') return null
+      budget -= thumb.png.length
+      const { Image } = $.ui.resolve(e)
+      // A cell is about twice as tall as it is wide.
+      const tall = Math.min(rows, Math.max(1, Math.ceil((wide * thumb.height) / thumb.width / 2)))
+      const columns = Math.min(wide, Math.max(4, Math.ceil((tall * 2 * thumb.width) / thumb.height)))
+      return (
+        <Button key={`picture-${item.id}`} plain label={`Open ${nameOf(item.path)}`} onPress={() => openItem($, item.path)}>
+          <Box flexDirection="column">
+            <Image source={{ png: thumb.png }} columns={columns} rows={tall} alt={nameOf(item.path)} />
+          </Box>
+        </Button>
+      )
+    }
+    const fileLine = ({ item, isFaded }: { item: Item; isFaded: boolean }) => (
+      <Box key={`row-${item.id}`} flexDirection="row" columnGap={1} alignItems="center">
+        <Text size="caption" dimColor={isFaded} color={isFaded ? undefined : STATE.done}>{item.how}</Text>
+        <Box flexGrow={1} flexShrink={1}>
+          <Button key={`file-${item.id}`} plain dimColor={isFaded || undefined} label={clean(nameOf(item.path))} onPress={() => openItem($, item.path)} />
+        </Box>
+        <Text size="caption" dimColor tabular>{`${clockText(at - item.at)} ago`}</Text>
+      </Box>
+    )
+
     const card = (r: Run) => {
       const act = doing[r.id]
       const title = (
@@ -265,32 +336,49 @@ export const register: Register = (on, options) => {
           <Box flexGrow={1} flexShrink={1}>
             <Text weight="semibold" wrap="truncate-end">{r.title}</Text>
           </Box>
-          <Text size="caption" dimColor tabular>{time(r)}</Text>
+          <Text size="caption" dimColor tabular>{`${act?.calls ? `${act.calls} calls · ` : ''}${time(r)}`}</Text>
         </Box>
       )
       if (size === 'line') return <Box key={r.id} flexDirection="column">{title}</Box>
 
-      const code = act?.code && rows > 0 ? act.code : null
+      const fresh = size === 'card' ? freshItems(made.filter(i => i.agentId === r.id), at, 3) : []
+      // A picture gives way once newer output has come and it has faded.
+      const shown = fresh.find(f => f.item.isImage && !f.isFaded)?.item
+      const past = (act?.trail ?? []).slice(0, -1)
+      const split = size === 'card' ? splitRows(rows, fresh.length, shown !== undefined, past.length) : { files: 0, picture: 0, trail: 0, code: rows }
+      const code = act?.code && split.code > 0 ? act.code : null
+      const latest = act?.trail?.at(-1)
+      const busy = latest && !latest.endedAt ? at - latest.at : 0
       const body = (
         <Box flexDirection="column">
           {title}
-          {size === 'card' && r.topic ? <Text size="caption" dimColor wrap="truncate-end">{r.topic}</Text> : null}
+          {size === 'card' && (act?.says || r.topic) ? <Text size="caption" dimColor wrap="truncate-end">{act?.says || r.topic}</Text> : null}
+          {split.trail > 0 && past.slice(-split.trail).map(s => (
+            <Text key={s.id} size="caption" mono dimColor wrap="truncate-end">
+              <Text color={s.isFailed ? STATE.failed : STATE.done}>{s.endedAt ? (s.isFailed ? '✗' : '✓') : '…'}</Text>
+              {` ${s.label}${s.endedAt - s.at >= 1000 ? ` · ${clockText(s.endedAt - s.at)}` : ''}`}
+            </Text>
+          ))}
           {size !== 'slim' && (
             <Box flexDirection="row" columnGap={1} alignItems="center">
               {spark(r)}
-              <Text size="caption" mono color={hue(r.model)} wrap="truncate-end">{act ? act.label : 'thinking…'}</Text>
+              <Text size="caption" mono color={hue(r.model)} wrap="truncate-end">
+                {act?.label ? `${act.label}${busy >= 5000 ? ` · ${clockText(busy)}` : ''}` : 'thinking…'}
+              </Text>
             </Box>
           )}
           {code ? (
             <Code
-              source={windowOf(code, rows, at)}
+              source={windowOf(code, split.code, at)}
               path={code.file || undefined}
               format={code.isDiff ? 'diff' : 'source'}
               wrap="truncate-end"
             />
           ) : size === 'slim' ? (
-            <Text size="caption" mono dimColor wrap="truncate-end">{act ? act.label : 'thinking…'}</Text>
+            <Text size="caption" mono dimColor wrap="truncate-end">{act?.label || 'thinking…'}</Text>
           ) : null}
+          {shown && split.picture ? picture(shown, split.picture) : null}
+          {fresh.slice(0, split.files).map(fileLine)}
         </Box>
       )
       if (size !== 'card') return <Box key={r.id} flexDirection="column">{body}</Box>
@@ -325,6 +413,13 @@ export const register: Register = (on, options) => {
         </Box>
         {list.length === 0 && <Text dimColor>No sub-agents yet.</Text>}
         {running.length > 0 && <Box flexDirection="column" gap={size === 'line' ? 0 : 1}>{running.map(card)}</Box>}
+        {shelf.length > 0 && (
+          <Box flexDirection="column">
+            <Text size="caption" weight="semibold">Latest files</Text>
+            {shelfPicture ? picture(shelfPicture, 9) : null}
+            {shelf.map(fileLine)}
+          </Box>
+        )}
         {finished.length > 0 && (
           <Box flexDirection="column">
             {finished.slice(0, doneRows).map(r => (

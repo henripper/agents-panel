@@ -2,6 +2,8 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
+import { noteWords } from './acts'
+
 const lastAsk = atom({ plugin: 'agents-panel', key: 'lastAsk' } as const, 0)
 const stamp = { plugin: 'agents-panel', key: 'stamp' } as const
 // Where a message's text came in: you, another sender, or the model.
@@ -76,6 +78,7 @@ export const registerStamps: Register = on => {
   on('session.append', async ($, e, next) => {
     const kept = await next(e)
     try {
+      if (e.agentId !== undefined && e.door === 'response') await noteWords($, e.agentId, e.message.content)
       if (e.agentId === undefined && DOORS.has(e.door) && !e.message.isMeta) {
         const at = Date.now()
         await put($, e.uuid, at)
